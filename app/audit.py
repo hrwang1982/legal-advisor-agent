@@ -16,7 +16,9 @@ import json
 import logging
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from threading import RLock
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.mysql_store import mysql_store
@@ -46,6 +48,7 @@ class AuditStore:
     """基于关系数据库（MySQL）的持久化审计账本与会话快照管理器。"""
 
     def __init__(self, db_path: Optional[str] = None):
+        self._lock = RLock()
         self.db_path = db_path
         self._mem_conn: Optional[sqlite3.Connection] = None
         if self.db_path:
@@ -58,6 +61,7 @@ class AuditStore:
             self._init_custom_db()
         else:
             self._init_db()
+        self._init_chain_boundary()
 
     def _init_db(self) -> None:
         mysql_store.init_schema()
@@ -146,27 +150,29 @@ class AuditStore:
 
     def _execute(self, sql: str, params: tuple = ()) -> int:
         if self.db_path:
-            conn = self._get_custom_conn()
-            cur = conn.cursor()
-            cur.execute(sql, params)
-            last_id = cur.lastrowid
-            conn.commit()
-            if self._mem_conn is None:
-                conn.close()
-            return last_id or cur.rowcount
+            with self._lock:
+                conn = self._get_custom_conn()
+                cur = conn.cursor()
+                cur.execute(sql, params)
+                last_id = cur.lastrowid
+                conn.commit()
+                if self._mem_conn is None:
+                    conn.close()
+                return last_id or cur.rowcount
         else:
             return mysql_store.execute(sql, params)
 
     def _query(self, sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
         if self.db_path:
-            conn = self._get_custom_conn()
-            conn.row_factory = sqlite3.Row
-            cur = conn.cursor()
-            cur.execute(sql, params)
-            rows = [dict(r) for r in cur.fetchall()]
-            if self._mem_conn is None:
-                conn.close()
-            return rows
+            with self._lock:
+                conn = self._get_custom_conn()
+                conn.row_factory = sqlite3.Row
+                cur = conn.cursor()
+                cur.execute(sql, params)
+                rows = [dict(r) for r in cur.fetchall()]
+                if self._mem_conn is None:
+                    conn.close()
+                return rows
         else:
             return mysql_store.query(sql, params)
 
@@ -264,23 +270,19 @@ class AuditStore:
         clean_ids = [str(t).strip() for t in thread_ids if t and str(t).strip()]
         if not clean_ids:
             return 0
-        placeholders = ",".join(["?"] * len(clean_ids))
-        try:
-            if not self.db_path:
-                return mysql_store.delete_qa_flow_records(clean_ids)
-            sql_snap = f"DELETE FROM session_snapshots WHERE thread_id IN ({placeholders})"
-            sql_audit = f"DELETE FROM audit_logs WHERE thread_id IN ({placeholders})"
-            sql_gaps = f"DELETE FROM rule_gaps WHERE thread_id IN ({placeholders})"
-            deleted = self._execute(sql_snap, tuple(clean_ids))
-            try:
-                self._execute(sql_audit, tuple(clean_ids))
-                self._execute(sql_gaps, tuple(clean_ids))
-            except Exception:
-                pass
+        with self._chain_transaction() as cur:
+            # Keep each IN list below SQLite's parameter limit, within one transaction.
+            deleted = 0
+            for offset in range(0, len(clean_ids), 500):
+                batch = clean_ids[offset:offset + 500]
+                placeholders = ",".join([self._param] * len(batch))
+                condition = f"thread_id IN ({placeholders})"
+                cur.execute(f"DELETE FROM audit_legacy_links WHERE audit_id IN "
+                            f"(SELECT id FROM audit_logs WHERE {condition})", batch)
+                for table in ("audit_logs", "rule_gaps", "session_snapshots"):
+                    cur.execute(f"DELETE FROM {table} WHERE {condition}", batch)
+                deleted += cur.rowcount  # session_snapshots removed
             return deleted
-        except Exception as e:
-            logger.error(f"[AuditStore] delete_snapshots 失败: {e}")
-            return 0
 
     def record_audit_event(
         self,
@@ -308,40 +310,23 @@ class AuditStore:
             ensure_ascii=False,
         )
 
-        last = self._query_one("SELECT entry_hash FROM audit_logs ORDER BY id DESC LIMIT 1")
-        prev_hash = last["entry_hash"] if last and last.get("entry_hash") else "GENESIS"
-        entry_hash = self._calc_hash(
-            prev_hash,
-            thread_id,
-            now,
-            event_type,
-            reviewer_name,
-            license_no,
-            decision,
-            final_answer,
-        )
-
-        row_id = 0
-        try:
-            self._execute(
-                """
-                INSERT INTO audit_logs (
-                    thread_id, timestamp, event_type, reviewer_name, license_no, reviewer_role,
-                    decision, comments, confidence, review_level, citations_json,
-                    draft_answer, final_answer, answer_diff, prev_hash, entry_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    thread_id, now, event_type, reviewer_name, license_no, reviewer_role,
-                    decision, comments, confidence, review_level, cites_str,
-                    draft_answer, final_answer, diff_text, prev_hash, entry_hash,
-                ),
-            )
-            max_row = self._query_one("SELECT MAX(id) as id FROM audit_logs")
-            if max_row and max_row.get("id"):
-                row_id = int(max_row["id"])
-        except Exception as e:
-            logger.error(f"[AuditStore] record_audit_event 写入失败: {e}")
+        with self._chain_transaction() as cur:
+            thread_column = "BINARY thread_id" if self._param == "%s" else "thread_id"
+            cur.execute(f"SELECT entry_hash FROM audit_logs WHERE {thread_column}={self._param} "
+                        "ORDER BY id DESC LIMIT 1", (thread_id,))
+            last = cur.fetchone()
+            prev_hash = last["entry_hash"] if last else "GENESIS"
+            record = dict(thread_id=thread_id, timestamp=now, event_type=event_type,
+                          reviewer_name=reviewer_name, license_no=license_no, reviewer_role=reviewer_role,
+                          decision=decision, comments=comments, confidence=confidence,
+                          review_level=review_level, citations_json=cites_str, draft_answer=draft_answer,
+                          final_answer=final_answer, answer_diff=diff_text, prev_hash=prev_hash)
+            entry_hash = self._thread_hash(record)
+            record["entry_hash"] = entry_hash
+            columns = ", ".join(record)
+            placeholders = ", ".join([self._param] * len(record))
+            cur.execute(f"INSERT INTO audit_logs ({columns}) VALUES ({placeholders})", tuple(record.values()))
+            row_id = cur.lastrowid
 
         return {
             "audit_id": row_id,
@@ -639,36 +624,143 @@ class AuditStore:
         )
         return True, f"提案 #{proposal_id} 已驳回"
 
+    @property
+    def _param(self):
+        return "%s" if not self.db_path and mysql_store.is_mysql else "?"
+
+    @contextmanager
+    def _chain_transaction(self, *, initialize=False):
+        """Serialize migration, appends and deletes across processes on the same database."""
+        with self._lock:
+            conn = self._get_custom_conn() if self.db_path else mysql_store.get_connection()
+            sqlite = isinstance(conn, sqlite3.Connection)
+            if sqlite:
+                conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            try:
+                if initialize:
+                    cur.execute("CREATE TABLE IF NOT EXISTS audit_chain_boundary "
+                                "(id INTEGER PRIMARY KEY, legacy_last_id BIGINT NOT NULL, "
+                                "legacy_count BIGINT NOT NULL, legacy_failed_at BIGINT NOT NULL)")
+                    cur.execute("CREATE TABLE IF NOT EXISTS audit_legacy_links "
+                                "(audit_id BIGINT PRIMARY KEY, link_hash VARCHAR(64) NOT NULL)")
+                if sqlite:
+                    cur.execute("BEGIN IMMEDIATE")
+                else:
+                    conn.begin()
+                if initialize:
+                    insert = "INSERT OR IGNORE" if sqlite else "INSERT IGNORE"
+                    cur.execute(f"{insert} INTO audit_chain_boundary "
+                                "(id, legacy_last_id, legacy_count, legacy_failed_at) VALUES (1,-1,0,0)")
+                cur.execute("SELECT legacy_last_id FROM audit_chain_boundary WHERE id=1"
+                            + ("" if sqlite else " FOR UPDATE"))
+                boundary = cur.fetchone()
+                if boundary is None:
+                    raise RuntimeError("审计链迁移边界缺失")
+                yield cur
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                cur.close()
+                if conn is not self._mem_conn:
+                    conn.close()
+
+    @staticmethod
+    def _thread_hash(row):
+        fields = {key: row[key] for key in (
+            "prev_hash", "thread_id", "timestamp", "event_type", "reviewer_name", "license_no",
+            "reviewer_role", "decision", "comments", "confidence", "review_level", "citations_json",
+            "draft_answer", "final_answer", "answer_diff",
+        )}
+        payload = json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _legacy_hash(self, row):
+        return self._calc_hash(*(row[k] for k in (
+            "prev_hash", "thread_id", "timestamp", "event_type", "reviewer_name",
+            "license_no", "decision", "final_answer"
+        )))
+
+    @classmethod
+    def _legacy_link(cls, previous, row):
+        snapshot = cls._thread_hash(row)
+        return hashlib.sha256(f"{previous}|{snapshot}".encode("utf-8")).hexdigest()
+
+    def _init_chain_boundary(self):
+        # Keep original global hashes intact. Each retained legacy entry also gets
+        # a commitment to its own thread predecessor as observed at migration.
+        with self._chain_transaction(initialize=True) as cur:
+            cur.execute("SELECT legacy_last_id FROM audit_chain_boundary WHERE id=1")
+            if cur.fetchone()["legacy_last_id"] >= 0:
+                return
+            cur.execute("SELECT * FROM audit_logs ORDER BY id")
+            rows = cur.fetchall()
+            previous = "GENESIS"
+            heads = {}
+            failed_at = 0
+            for row in rows:
+                tid = row["thread_id"]
+                if not failed_at and (row["prev_hash"] != previous or self._legacy_hash(row) != row["entry_hash"]):
+                    failed_at = row["id"]
+                previous = row["entry_hash"]
+                link = self._legacy_link(heads.get(tid, "GENESIS"), row)
+                cur.execute(f"INSERT INTO audit_legacy_links (audit_id, link_hash) "
+                            f"VALUES ({self._param}, {self._param})", (row["id"], link))
+                heads[tid] = previous
+            last = rows[-1]["id"] if rows else 0
+            cur.execute(f"UPDATE audit_chain_boundary SET legacy_last_id={self._param}, "
+                        f"legacy_count={self._param}, legacy_failed_at={self._param} WHERE id=1",
+                        (last, len(rows), failed_at))
+
     def verify_hash_chain(self) -> Tuple[bool, int, str]:
-        """校验全量审计账本哈希链完整性，检测是否存在篡改或中间记录删除。"""
-        rows = self._query(
-            """
-            SELECT id, thread_id, timestamp, event_type, reviewer_name, license_no,
-                   decision, final_answer, prev_hash, entry_hash
-            FROM audit_logs ORDER BY id ASC
-            """
-        )
+        report = self.chain_report()
+        message = " ".join(filter(None, (report["verification_message"], report["legacy_summary"])))
+        return report["chain_valid"], report["total_records"], message
 
-        expected_prev = "GENESIS"
-        for r in rows:
-            row_id = r["id"]
-            tid = r["thread_id"]
-            ts = r["timestamp"]
-            ev = r["event_type"]
-            r_name = r.get("reviewer_name") or ""
-            lic = r.get("license_no") or ""
-            dec = r.get("decision") or ""
-            final_ans = r.get("final_answer") or ""
-            prev_h = r["prev_hash"]
-            entry_h = r["entry_hash"]
+    def chain_report(self):
+        boundary = self._query_one("SELECT * FROM audit_chain_boundary WHERE id=1")
+        if not boundary or boundary["legacy_last_id"] < 0:
+            raise RuntimeError("缺少已完成的审计链迁移记录")
+        rows = self._query("SELECT a.*, l.link_hash FROM audit_logs a LEFT JOIN audit_legacy_links l "
+                           "ON l.audit_id=a.id ORDER BY a.id")
+        heads = {}
+        failures = {}
+        passed = 0
+        for row in rows:
+            tid = row["thread_id"]
+            if tid in failures:
+                continue
+            prev = heads.get(tid, "GENESIS")
+            if row["id"] <= boundary["legacy_last_id"]:
+                linked = row["link_hash"] == self._legacy_link(prev, row)
+                computed = self._legacy_hash(row)
+            else:
+                linked = row["prev_hash"] == prev
+                computed = self._thread_hash(row)
+            if not linked or computed != row["entry_hash"]:
+                reason = "前序链接校验失败" if not linked else "记录内容校验失败"
+                failures[tid] = f"流水 {tid} 的记录 #{row['id']} {reason}"
+                continue
+            passed += 1
+            heads[tid] = row["entry_hash"]
 
-            if prev_h != expected_prev:
-                return False, len(rows), f"记录 #{row_id} 的 prev_hash 断裂（期望 {expected_prev}，实际 {prev_h}）"
-            calc = self._calc_hash(prev_h, tid, ts, ev, r_name, lic, dec, final_ans)
-            if calc != entry_h:
-                return False, len(rows), f"记录 #{row_id} 的 entry_hash 校验失败（内容疑似被篡改）"
-            expected_prev = entry_h
-        return True, len(rows), "审计哈希链完整无篡改"
+        message = f"现存 {len(rows)} 条，校验通过 {passed} 条"
+        if failures:
+            skipped = len(rows) - passed - len(failures)
+            message += f"，失败 {len(failures)} 条，同流水后续跳过 {skipped} 条。" + "。".join(failures.values())
+        elif not rows:
+            message += "，暂无可校验记录"
+        history = ""
+        if boundary["legacy_count"]:
+            failed_at = boundary["legacy_failed_at"]
+            result = f"旧链未通过，首个异常为 #{failed_at}。" if failed_at else "旧链通过。"
+            history = f"独立验链起点：迁移时共 {boundary['legacy_count']} 条，截至 #{boundary['legacy_last_id']}。{result}"
+        return {"chain_valid": not failures and not boundary["legacy_failed_at"],
+                "thread_chains_valid": not failures, "total_records": len(rows), "passed_records": passed,
+                "verified_at": self._now_iso(), "verification_message": message,
+                "legacy_summary": history, "legacy_failed_at": boundary["legacy_failed_at"] or None}
 
 
 # 默认全局持久化审计实例

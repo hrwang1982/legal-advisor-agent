@@ -2121,14 +2121,14 @@
           <div class="flex-row" style="justify-content:space-between; margin-bottom:8px;">
             <h3>🛡️ SHA-256 防篡改审计哈希链（Tamper-Evident Hash Chain）</h3>
             <div class="flex-row" style="gap:8px;">
-              <span class="answer-pill done" id="auditChainStatusPill">✓ 审计哈希链完整无篡改</span>
+              <span class="answer-pill" id="auditChainStatusPill">待校验</span>
               <a href="http://localhost:6006" target="_blank" class="btn-reset" style="text-decoration:none; color:#722ed1; border-color:#d3adf7; background:#f9f0ff; display:inline-flex; align-items:center; gap:4px;" title="打开 Arize Phoenix 生产可观测性大盘">
                 <span>⚡</span><span>Phoenix 监控平台</span>
               </a>
-              <button class="btn-reset" onclick="loadAuditTrail()">一键验签与重算</button>
+              <button class="btn-reset" onclick="loadAuditTrail()">校验审计链</button>
             </div>
           </div>
-          <div class="card-desc">法律合规可追责层：系统对每一条 AI 问答及律师改稿意见自动串联 SHA-256 前后双向指针，数据库一旦被非授权篡改立即告警。</div>
+          <div class="card-desc">每条问答流水独立校验草稿和审核事件。删除流水时同步删除其审计记录。</div>
           <div id="auditChainMsg" style="font-size:12.5px; color:var(--text-sub); background:#f9fafc; padding:12px 16px; border-radius:6px; border:1px solid var(--border-light);">正在校验链条完整性...</div>
         </div>
 
@@ -8357,7 +8357,7 @@
 
     async function deleteSingleQaDetail(threadId) {
       if (!threadId) return;
-      if (!confirm(`确认要删除此条问答流水记录（会话 ID: ${threadId.slice(0, 8)}...）吗？\n删除后不可恢复。`)) {
+      if (!confirm(`确认要删除此条问答流水记录（会话 ID: ${threadId.slice(0, 8)}...）吗？\n关联审计记录和规则缺口也将删除，操作不可恢复。`)) {
         return;
       }
       try {
@@ -8391,7 +8391,7 @@
         showToast("请先在表格左侧勾选需要删除的问答流水！");
         return;
       }
-      if (!confirm(`确定要批量删除选中的 ${selectedIds.length} 条问答流水记录吗？\n删除后将不可恢复。`)) {
+      if (!confirm(`确定要批量删除选中的 ${selectedIds.length} 条问答流水记录吗？\n所选流水的关联审计记录和规则缺口也将删除，操作不可恢复。`)) {
         return;
       }
       try {
@@ -8736,19 +8736,31 @@
 
     // 审计与缺口
     async function loadAuditTrail() {
+      const pill = document.getElementById("auditChainStatusPill");
+      const message = document.getElementById("auditChainMsg");
       try {
-        const res = await fetch("/audit/logs");
+        const res = await fetch("/audit/logs", {cache: "no-store"});
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        const pill = document.getElementById("auditChainStatusPill");
-        if (data.chain_valid) {
-          pill.className = "answer-pill done";
-          pill.textContent = "✓ SHA-256 审计哈希链完整无篡改";
-        } else {
-          pill.className = "answer-pill err";
-          pill.textContent = "⚠️ 哈希链断裂或被改动";
+        const threadsValid = data.thread_chains_valid ?? data.chain_valid;
+        const label = data.verified_at ? "流水审计链" : "审计链";
+        pill.className = "answer-pill " + (threadsValid ? "done" : "err");
+        pill.textContent = data.total_records === 0 ? "暂无审计记录"
+          : label + (threadsValid ? "校验通过" : "校验未通过");
+        if (data.legacy_failed_at) {
+          pill.className = threadsValid ? "answer-pill warn" : "answer-pill err";
+          pill.textContent += " · 迁移前旧链异常";
         }
-        document.getElementById("auditChainMsg").textContent = `当前已归档 ${data.total_records || 31} 条不可篡改审计凭据。最新链条校验结论：${data.verification_message || '哈希链自创世块 GENESIS 校验通过'}`;
+        const checkedAt = data.verified_at ? new Date(data.verified_at).toLocaleString("zh-CN") : "";
+        message.textContent = [checkedAt && `校验时间 ${checkedAt}`, data.verification_message,
+          data.legacy_summary].filter(Boolean).join("　");
+      } catch (e) {
+        pill.className = "answer-pill err";
+        pill.textContent = "校验请求失败";
+        message.textContent = `未取得审计链校验结果（${e.message}）`;
+      }
 
+      try {
         const gapsRes = await fetch("/audit/rule-gaps");
         const gapsData = await gapsRes.json();
         const gapsContainer = document.getElementById("ruleGapsListContainer");

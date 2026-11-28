@@ -544,14 +544,9 @@ if _HAS_FASTAPI:
 
     @app.get("/audit/logs")
     def get_audit_logs(thread_id: Optional[str] = None, limit: int = 50):
-        chain_ok, total, msg = audit_store.verify_hash_chain()
-        logs = audit_store.list_audit_logs(thread_id=thread_id, limit=limit)
-        return {
-            "chain_valid": chain_ok,
-            "total_records": total,
-            "verification_message": msg,
-            "logs": logs,
-        }
+        report = audit_store.chain_report()
+        report["logs"] = audit_store.list_audit_logs(thread_id=thread_id, limit=limit)
+        return report
 
     @app.get("/audit/rule-gaps")
     def get_rule_gaps(limit: int = 50):
