@@ -526,6 +526,9 @@ def _render_structured_template_answer(
             "权利人可依法主张相应实体权利或救济（含继续履行、解除合同、经济补偿或损害赔偿等）。"
         )
 
+    if "证据" in query and "微信" in query and any(w in query for w in ("解除", "辞退", "不用来", "不用上班")):
+        lines.append("· 待证事实是通知的发送人、内容和送达时间。现有微信记录可核对聊天双方和原话；请保留完整会话及原设备，并补充能印证发送人身份和实际停工经过的材料。")
+
     if missing_facts:
         lines.append("")
         lines.append("【四、待核实关键事实与补证建议】")
@@ -715,6 +718,8 @@ def generate_answer(
             line += f"\n  关联备注：{c.note}"
         blocks.append(line)
     cite_block = "\n".join(blocks)
+    if "证据" in query:
+        extra_constraints += "\n请区分待证事实、已有材料可证明的范围和仍需补充的材料。"
     fb = f"\n【执业律师审核意见（必须在回答中完整体现）】\n{feedback}\n" if feedback else ""
     prec = f"\n{precedence_note}\n" if precedence_note else ""
     sub_block = "\n【拆解子争点】\n" + "\n".join(f"{i+1}. {s}" for i, s in enumerate(subs)) + "\n"

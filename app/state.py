@@ -17,6 +17,11 @@ class AgentState(TypedDict, total=False):
     query: str
     # 多轮对话上下文历史（[{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]）
     history: List[dict]
+    case_memory: dict
+    turn_facts: dict
+    case_query: str
+    case_notice: str
+    date_question: str
     # 知识库检索范围（all / none / 不使用知识库 / 自定义知识库或文档路径）
     kb_scope: str
     # 当前问答指定模型与深度思考开关

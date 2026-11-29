@@ -31,6 +31,7 @@ except ImportError:
             self.resume = resume
 
 from app.audit import audit_store
+from app.case_context import NEW_CASE
 from app.config import settings
 from app.graph import graph
 from app.ingest import invalidate_cache, load_nodes
@@ -220,11 +221,20 @@ def check_kb_manage_permission(user_identifier: Optional[str], collection_id: st
 
 
 def handle_legal_query(req: QueryReq, user_id: Optional[str] = None) -> Dict[str, Any]:
-    tid = req.thread_id or str(uuid.uuid4())
+    new_case = bool(NEW_CASE.match(req.query))
+    tid = str(uuid.uuid4()) if new_case else req.thread_id or str(uuid.uuid4())
     cfg = {"configurable": {"thread_id": tid}}
     payload: Dict[str, Any] = {"query": req.query, "thread_id": tid}
-    if req.history:
-        payload["history"] = req.history
+    history = req.history or []
+    for index in range(len(history) - 1, -1, -1):
+        if history[index].get("role") == "user" and NEW_CASE.match(history[index].get("content", "")):
+            history = history[index:]
+            break
+    if new_case or history:
+        payload["history"] = [] if new_case else history
+    payload["turn_facts"] = {"act_date": req.act_date, "act_end_date": req.act_end_date, "region": req.region}
+    payload["human_feedback"] = ""
+    payload["review_action"] = ""
     if req.act_date:
         payload["act_date"] = req.act_date
     if req.act_end_date:

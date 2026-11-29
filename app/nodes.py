@@ -17,6 +17,7 @@ except ImportError:
         # P0 安全加固：无 langgraph 环境下禁止静默返回 approve 自动放行！返回空字典表示挂起待审
         return {}
 
+from app.case_context import prepare_case
 from app.audit import audit_store, compute_answer_diff
 from app.compliance import (
     build_compliance_disclaimer,
@@ -34,6 +35,7 @@ from app.ingest import (
     load_nodes,
     resolve_canonical_law_name,
 )
+from app.issue_review import review_text, version_review
 from app.kb import normalize_article_id
 from app.knowledge import knowledge_center
 from app.llm import (
@@ -148,14 +150,29 @@ def extract_facts_node(state: AgentState) -> Dict:
             },
         }
 
+    memory, case_query, notice, question = prepare_case(state, masked_q)
+    event = memory["dates"].get(memory["focus"], {})
     summary = analyze_facts(
-        masked_q,
-        explicit_act_date=state.get("act_date"),
-        explicit_end_date=state.get("act_end_date"),
-        explicit_region=state.get("region"),
+        case_query,
+        explicit_act_date=event.get("value"),
+        explicit_end_date=memory.get("end"),
+        explicit_region=memory.get("region"),
     )
+    if event and summary.date_granularity != "invalid":
+        summary.act_date_source = event["source"]
+        summary.date_granularity = event["precision"]
+    fact_summary = summary.to_dict()
+    fact_summary["event_dates"] = memory["dates"]
+    fact_summary["reference_event"] = memory["focus"]
     out: Dict = {
         "masked_query": masked_q,
+        "case_query": case_query,
+        "case_memory": memory,
+        "case_notice": notice,
+        "date_question": question,
+        "act_date": summary.act_date if event else "",
+        "act_end_date": summary.act_end_date,
+        "region": summary.region,
         "compliance_info": {
             "pii_masked": bool(pii_types),
             "pii_types": pii_types,
@@ -163,20 +180,22 @@ def extract_facts_node(state: AgentState) -> Dict:
             "entities": coi["entities"],
             "conflicts": coi["conflicts"],
         },
-        "fact_summary": summary.to_dict(),
+        "fact_summary": fact_summary,
     }
-    if summary.act_date_source in ("explicit", "extracted"):
-        out["act_date"] = summary.act_date
-    if summary.act_end_date:
-        out["act_end_date"] = summary.act_end_date
-    if summary.region:
-        out["region"] = summary.region
+    if question:
+        fact_summary["clarification_questions"] = [question]
+        out.update(
+            ranked=[], rule_notes=[question], precedence=[], validation_notes=[],
+            rerank_scores=[], structured_queries={},
+            rule_plan={"mode": "clarify", "confidence": "B", "review": "must",
+                       "reason": question, "verify_actions": [question]},
+        )
     return out
 
 
 # 1) 问题拆解（优先使用脱敏后文本防止敏感信息外发）
 def decompose(state: AgentState) -> Dict:
-    q = state.get("masked_query") or state["query"]
+    q = state.get("case_query") or state.get("masked_query") or state["query"]
     if _is_no_kb(state):
         return {"decomposed": [q]}
     subs = decompose_query(q)
@@ -189,12 +208,14 @@ def rewrite(state: AgentState) -> Dict:
         return {"rewritten_queries": [], "structured_queries": {}}
 
     queries: List[str] = []
+    if state.get("case_query") and state["case_query"] != state.get("masked_query"):
+        queries.append(state["case_query"])
     for sub in state.get("decomposed", []):
         queries.extend(rewrite_queries(sub))
 
     # 生成三维法律检索式：最精准、找例外、查后果
     structured = generate_structured_queries(
-        state.get("masked_query") or state.get("query", ""),
+        state.get("case_query") or state.get("masked_query") or state.get("query", ""),
         sub_questions=state.get("decomposed"),
         fact_summary=state.get("fact_summary"),
     )
@@ -219,7 +240,7 @@ def retrieve(state: AgentState) -> Dict:
 
     fs = _ensure_fact_summary(state)
     act_date = state.get("act_date") or fs.get("act_date") or date.today().isoformat()
-    act_date_source = "explicit" if state.get("act_date") else fs.get("act_date_source", "assumed_today")
+    act_date_source = fs.get("act_date_source") or ("explicit" if state.get("act_date") else "assumed_today")
 
     nodes = load_nodes()
     node_index: Dict[Tuple[str, str, str], object] = {}
@@ -412,7 +433,7 @@ def rerank_node(state: AgentState) -> Dict:
 
     candidates = state.get("validated", [])
     sub_queries = state.get("decomposed") or []
-    scored = rerank(state["query"], candidates, sub_queries=sub_queries)
+    scored = rerank(state.get("case_query") or state["query"], candidates, sub_queries=sub_queries)
     filtered = filter_by_relevance(scored)
     dropped_cnt = len(scored) - len(filtered)
     notes = [f"重排：{c.brief()} → 相关性 {c.rerank_score:.3f}" for c in filtered]
@@ -478,7 +499,7 @@ def rules_node(state: AgentState) -> Dict:
     comp = state.get("compliance_info") or {}
     act_date = state.get("act_date") or fs.get("act_date") or date.today().isoformat()
     act_end_date = state.get("act_end_date") or fs.get("act_end_date") or ""
-    act_date_source = "explicit" if state.get("act_date") else fs.get("act_date_source", "assumed_today")
+    act_date_source = fs.get("act_date_source") or ("explicit" if state.get("act_date") else "assumed_today")
     user_region = state.get("region") or fs.get("region") or ""
 
     notes: List[str] = []
@@ -534,6 +555,9 @@ def rules_node(state: AgentState) -> Dict:
 
     # 7.1 法律级版本定位留痕
     timelines = build_version_timelines()
+    overlaps = {}
+    located_laws = set()
+    approved = []
     for law in sorted({c.law_name for c in cites if c.law_name}):
         o = temporal_locate(act_date, timelines.get(law, []))
         if o.status == RuleStatus.CONFLICT:
@@ -549,9 +573,15 @@ def rules_node(state: AgentState) -> Dict:
                 f"版本时间线重叠：《{law}》有 {len(versions)} 条版本记录覆盖核验日期 {act_date}。"
                 f"涉及版本为{'、'.join(versions)}。需人工核对各版的施行日、失效日和衔接规定，确认适用版本。"
             )
+            articles = dict.fromkeys(c.article + c.paragraph for c in cites if c.law_name == law and c.article)
+            overlaps[law] = o.detail["gap_reason"]
+            if articles:
+                overlaps[law] += " 本次命中的条文为" + "、".join(articles) + "。"
             active_outcomes.append(o)
         if o.status == RuleStatus.HIT:
             ver = o.detail.get("applicable_version")
+            if "applicable_version" in o.detail:
+                located_laws.add(law)
             if ver:
                 notes.append(f"版本定位：《{law}》依 {act_date} 适用 {ver}。")
             elif o.detail.get("applicable") is False:
@@ -625,6 +655,10 @@ def rules_node(state: AgentState) -> Dict:
                 f"时间效力：{label} — {o.reason}；输出必须标注该条现已失效，不得以现行法主张。"
             )
         kept.append(c)
+        if (c.law_name in located_laws and c.verified and c.article and c.content
+                and o.status == RuleStatus.HIT and o.detail.get("applicable")
+                and not reg.get("regional_warning") and not c.partially_invalid and c.validity == "现行有效"):
+            approved.append(c)
 
     if dropped:
         notes.append(f"效力过滤：已排除 {dropped} 条在 {act_date}（或当前地域）不适用的条文。")
@@ -730,6 +764,23 @@ def rules_node(state: AgentState) -> Dict:
 
     overall = aggregate_outcomes(active_outcomes, fallback_reason="本次未产生可判定的规则条目")
     plan = fallback_plan(overall)
+    if overlaps and plan["mode"] == "escalate":
+        other_blockers = any(
+            (o.status == RuleStatus.CONFLICT and "overlapping_versions" not in o.detail)
+            or (o.status in (RuleStatus.MISS, RuleStatus.PARTIAL) and not o.llm_allowed)
+            for o in active_outcomes
+        )
+        raw = state.get("masked_query") or state.get("query", "")
+        issues = version_review(raw, state.get("case_query") or raw, overlaps, approved, cites)
+        if other_blockers:
+            for issue in issues:
+                issue["blocked"] = list(overlaps)
+            plan["other_blockers"] = True
+        plan["version_issues"] = issues
+        plan["overlaps"] = overlaps
+        for issue in issues:
+            for law in issue["blocked"]:
+                plan["verify_actions"].append(f"争点“{issue['question']}”：{overlaps[law]}")
     for mf in fs.get("missing_facts", [])[:3]:
         if mf not in plan["verify_actions"]:
             plan["verify_actions"].append(mf)
@@ -988,12 +1039,19 @@ def synthesize(state: AgentState) -> Dict:
 
     struct_queries = state.get("structured_queries") or {}
 
-    if mode == "escalate":
+    if mode in ("escalate", "clarify"):
         answer = (
             "【规则判定：需法定机关或执业律师人工裁决，本系统不出具实体结论】\n"
             f"原因：{plan.get('reason', '规则未覆盖或存在冲突')}\n"
             "依《中华人民共和国立法法》（2023年修正）第105条、第106条相关规定，此类规范冲突情形应由有权机关裁决或由执业律师核实特别法转致条款后按程序处理。"
         )
+        if plan.get("version_issues"):
+            scoped = review_text(plan["version_issues"], plan["overlaps"], cites)
+            answer = answer + "\n" + scoped if plan.get("other_blockers") else scoped
+        if mode == "clarify":
+            answer = state["date_question"]
+        if state.get("case_notice"):
+            answer = state["case_notice"] + "\n" + answer
         escalate_traces = align_answer_to_citations(answer, cites)
         return {
             "final_output": TwoLayerAnswer(
@@ -1013,7 +1071,7 @@ def synthesize(state: AgentState) -> Dict:
 
     constraints = prompt_footer_from_plan(plan)
     raw_answer = generate_answer(
-        state.get("masked_query") or state["query"],
+        state.get("case_query") or state.get("masked_query") or state["query"],
         cites,
         state.get("human_feedback"),
         extra_constraints=constraints,
@@ -1023,6 +1081,8 @@ def synthesize(state: AgentState) -> Dict:
     )
 
     verified_answer, post_notes = post_verify_answer(raw_answer, cites, plan)
+    if state.get("case_notice"):
+        verified_answer = state["case_notice"] + "\n" + verified_answer
     llm_err = get_and_clear_last_llm_error()
     if llm_err:
         post_notes.append(f"LLM调用告警：外部模型调用异常（{llm_err}），已降级为规则骨架兜底并强制人工必审。")
@@ -1220,6 +1280,7 @@ def human_review(state: AgentState) -> Dict:
         updated_q = f"{state['query']}；{extra_query}" if extra_query else state["query"]
         out_re: Dict = {
             "query": updated_q,
+            "turn_facts": {"act_date": new_act_date, "region": new_region},
             "human_approved": False,
             "human_feedback": comments,
             "review_action": "re_retrieve",

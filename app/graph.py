@@ -46,7 +46,7 @@ def _is_no_kb_scope(state: AgentState) -> bool:
 
 def route_after_extract_facts(state: AgentState) -> str:
     """若选中「不使用知识库」，直接跳过拆解、改写、知识库检索与规则过滤，直达 synthesize 由大模型直接生成答复。"""
-    if _is_no_kb_scope(state):
+    if _is_no_kb_scope(state) or state.get("date_question"):
         return "synthesize"
     return "decompose"
 
@@ -123,23 +123,7 @@ class _FallbackCompiledGraph:
                 self._states[tid] = state
                 return state
             if next_step == "extract_facts":
-                steps = (
-                    (extract_facts_node, synthesize)
-                    if _is_no_kb_scope(state)
-                    else (
-                        extract_facts_node,
-                        decompose,
-                        rewrite,
-                        retrieve,
-                        validate,
-                        rerank_node,
-                        rank_hierarchy,
-                        rules_node,
-                        synthesize,
-                    )
-                )
-                for fn in steps:
-                    state.update(fn(state))
+                self._run_query(state)
             elif next_step == "synthesize":
                 state.update(synthesize(state))
             self._pending_interrupts[tid] = self._build_interrupt_payload(state)
@@ -149,11 +133,18 @@ class _FallbackCompiledGraph:
         if isinstance(payload, dict):
             state.update(payload)
         state["human_approved"] = False
+        self._run_query(state)
+        self._pending_interrupts[tid] = self._build_interrupt_payload(state)
+        self._states[tid] = state
+        return state
+
+    @staticmethod
+    def _run_query(state):
+        state.update(extract_facts_node(state))
         steps = (
-            (extract_facts_node, synthesize)
-            if _is_no_kb_scope(state)
+            (synthesize,)
+            if route_after_extract_facts(state) == "synthesize"
             else (
-                extract_facts_node,
                 decompose,
                 rewrite,
                 retrieve,
@@ -166,9 +157,6 @@ class _FallbackCompiledGraph:
         )
         for fn in steps:
             state.update(fn(state))
-        self._pending_interrupts[tid] = self._build_interrupt_payload(state)
-        self._states[tid] = state
-        return state
 
     def get_state(self, config):
         tid = ((config or {}).get("configurable") or {}).get("thread_id", "default")
